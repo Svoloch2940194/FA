@@ -1,138 +1,121 @@
-## Краткая сводка по версиям
+# Changes to `_vdv_atn_fwd_inner`: from v0 to v4
 
-| Версия | Ключевое изменение |
-|--------|-------------------|
-| v0 | Исходная реализация (baseline) |
-| v1 | Предскейлинг `q`, убраны `propagate_nan` |
-| v2 | `q.type` → `q.dtype` для корректности на Ascend |
-| v3 | Оптимизация порядка загрузки и обновления статистик |
-| v4 | Переход на `exp2`, inline causal mask, direct-pointer mask, поддержка fp8 |
+## Version summary
+
+| Version | Key change |
+|---------|------------|
+| v0 | Initial implementation (baseline) |
+| v1 | Pre-scaling of `q`, removed `propagate_nan` |
+| v2 | `q.type` → `q.dtype` for Ascend correctness |
+| v3 | Optimized load order and statistics update |
+| v4 | Switched to `exp2`, inline causal mask, direct-pointer mask, fp8 support |
 
 ---
 
 ## v0 → v1
 
-- **Убран `propagate_nan`** из `tl.max` и `tl.maximum` — упрощение и совместимость с целевым бэкендом.
-- **Введён предскейлинг `q`**:
+- **Removed `propagate_nan`** from `tl.max` and `tl.maximum` — simplification and compatibility with the target backend.
+- **Introduced pre-scaling of `q`**:
   ```python
   q_scaled = (q * qk_scale).to(q.type)
   qk = tl.dot(q_scaled, tl.trans(k))
   ```
-  вместо масштабирования уже вычисленной матрицы `qk = qk * qk_scale`. Экономит одну полноразмерную операцию над `qk` на каждой итерации и позволяет Cube Core работать сразу с масштабированными данными.
-- **Убран `m_i = m_ij.to(m_i.type)`** — типы уже согласованы.
-- Цикл: `tl.range(...)` → `range(...)` (без `loop_unroll_factor`).
-- Убраны лишние `tl.multiple_of` / дублирующие комментарии.
+  instead of scaling the already computed `qk` matrix via `qk = qk * qk_scale`. This saves one full-size operation over `qk` on each iteration and lets the Cube Core work directly with scaled data.
+- **Removed `m_i = m_ij.to(m_i.type)`** — the types are already consistent.
+- Loop: `tl.range(...)` → `range(...)` (without `loop_unroll_factor`).
+- Removed redundant `tl.multiple_of` / duplicate comments.
 
 ---
 
 ## v1 → v2
 
-- **`q.type` → `q.dtype`** во всех приведениях (`q_scaled`, `p_cast`). Корректный способ получения типа тензора в Triton на Ascend — `.type` мог работать нестабильно.
-- Добавлены комментарии (на русском) с описанием этапов: QK на Cube Core, маска, online-softmax на Vector Core, PV на Cube Core, обновление аккумулятора.
-- Логика без изменений.
+- **`q.type` → `q.dtype`** in all casts (`q_scaled`, `p_cast`). The correct way to get a tensor type in Triton on Ascend is `.type`, which could be unstable.
+- Added comments (in Russian) describing the stages: QK on Cube Core, mask, online-softmax on Vector Core, PV on Cube Core, accumulator update.
+- Logic unchanged.
 
 ---
 
 ## v2 → v3
 
-- **`v` загружается в начале итерации** (до вычисления `qk`), чтобы перекрыть загрузку с вычислениями.
-- **Изменён способ применения маски**:
+- **`v` is loaded at the beginning of the iteration** (before computing `qk`) to overlap loading with computation.
+- **Changed the way the mask is applied**:
   ```python
   qk = tl.where(mask, -1.0e4, qk)   # v3
   ```
-  вместо аддитивного `qk = qk + tl.where(mask, -1.0e4, 0.0)` — прямая подстановка в маскированные позиции без лишнего сложения.
-- **Переиспользование переменной `m_i`** для `alpha`:
+  instead of additive `qk = qk + tl.where(mask, -1.0e4, 0.0)` — direct substitution into masked positions without an extra addition.
+- **Reused the variable `m_i`** for `alpha`:
   ```python
   m_i = tl.math.exp(m_i - m_ij)
   l_i = l_i * m_i + l_ij
   acc = acc * m_i[:, None] + pv
   m_i = m_ij
   ```
-  Экономит один промежуточный тензор `alpha` в UB.
+  Saves one intermediate tensor `alpha` in UB.
 
 ---
 
-## v3 → v4 (основные изменения)
+## v3 → v4 (main changes)
 
-### Сигнатура
-- `stride_am: tl.constexpr` — страйд маски теперь compile-time константа.
-- `start_m` → **`task_m_idx`** (семантическое переименование).
-- `qk_scale: tl.constexpr` → **`sm_scale: tl.constexpr`** — теперь передаётся именно softmax-масштаб, а не заранее пересчитанный `qk_scale`.
-- `offs_m`, `offs_n` больше **не** `tl.constexpr` — становятся обычными рантайм-тензорами (нужны для inline-маски).
-- Убран `tl.static_assert(BLOCK_M >= BLOCK_N)`.
+### Signature
+- `stride_am: tl.constexpr` — the mask stride is now a compile-time constant.
+- `start_m` → **`task_m_idx`** (semantic renaming).
+- `qk_scale: tl.constexpr` → **`sm_scale: tl.constexpr`** — now the actual softmax scale is passed, not a precomputed `qk_scale`.
+- `offs_m`, `offs_n` are **no longer** `tl.constexpr` — they become ordinary runtime tensors (needed for the inline mask).
+- Removed `tl.static_assert(BLOCK_M >= BLOCK_N)`.
 
-### Переход на `exp2` (ключевая оптимизация)
-Введена константа:
+### Switch to `exp2` (key optimization)
+A constant was introduced:
 ```python
 RCP_LN2: tl.constexpr = 1.4426950408889634  # log2(e)
 qk_scale: tl.constexpr = sm_scale * RCP_LN2
 ```
-Все экспоненты заменены на `exp2`:
+All exponentials were replaced with `exp2`:
 - `tl.math.exp(qk - m_ij)` → `tl.math.exp2(qk - m_ij)`
 - `tl.math.exp(m_i - m_ij)` → `tl.math.exp2(m_i - m_ij)`
 
-Это позволяет использовать аппаратную инструкцию `exp2` на Vector Core без дополнительного умножения на `ln(2)` внутри каждой экспоненты — заметное ускорение softmax.
+This allows using the hardware `exp2` instruction on the Vector Core without an additional multiplication by `ln(2)` inside each exponential — a noticeable speedup for softmax.
 
-### Маска: два независимых механизма
+### Mask: two independent mechanisms
 
-1. **Внешняя маска `ATTEN_MASK`** (опциональная, из памяти) — прямая адресная арифметика вместо `tl.make_block_ptr`:
+1. **External mask `ATTEN_MASK`** (optional, from memory) — direct address arithmetic instead of `tl.make_block_ptr`:
    ```python
    if ATTEN_MASK is not None:
        am_ptrs = ATTEN_MASK + offs_m[:, None] * stride_am + (lo + offs_n[None, :])
    ...
    if ATTEN_MASK is not None:
        atten_mask = tl.load(am_ptrs)
-       qk += atten_mask * RCP_LN2   # домножение на log2(e), т.к. дальше exp2
+       qk += atten_mask * RCP_LN2   # multiply by log2(e), since exp2 is used below
        am_ptrs += BLOCK_N
    ```
-   `attn_mask_ptr = tl.make_block_ptr(...)` и `tl.advance(attn_mask_ptr, ...)` удалены — прямая индексация легче оптимизируется компилятором и не создаёт накладных расходов на block-ptr.
+   `attn_mask_ptr = tl.make_block_ptr(...)` and `tl.advance(attn_mask_ptr, ...)` were removed — direct indexing is easier for the compiler to optimize and avoids block-ptr overhead.
 
-2. **Causal-маска для STAGE 2** — теперь генерируется inline, а не читается из `ATTEN_MASK`:
+2. **Causal mask for STAGE 2** — now generated inline rather than read from `ATTEN_MASK`:
    ```python
    mask = offs_m[:, None] >= (start_n + offs_n[None, :])
    qk = tl.where(mask, qk, -float("inf"))
    ```
-   Это устраняет необходимость внешней диагональной маски для causal-режима.
+   This eliminates the need for an external diagonal mask in causal mode.
 
-### Обновление аккумулятора
-Разделено на два шага для лучшей переиспользуемости регистров:
+### Accumulator update
+Split into two steps for better register reuse:
 ```python
 acc = acc * alpha[:, None]
 ...
 acc += tl.dot(p, v)
 ```
-вместо `acc = acc * alpha[:, None] + pv`.
+instead of `acc = acc * alpha[:, None] + pv`.
 
-### Поддержка fp8
-Добавлена ветка:
+### fp8 support
+A branch was added:
 ```python
 if fp8_v:
     p = p.to(tl.float8e5)
 else:
     p = p.to(v.dtype)
 ```
-Ранее приведение было жёстко к `q.type` — теперь корректно для fp8-V и для смешанных типов.
+Previously the cast was hardcoded to `q.type` — now it is correct for fp8-V and for mixed types.
 
-### Прочее
-- `p_cast` удалён — `p` используется напрямую в `tl.dot(p, v)`.
-- `STAGE == 1/2/else` инициализируют только `lo, hi` — вся работа с маской вынесена за пределы STAGE-ветвления.
-- `am_ptrs += BLOCK_N` — инкремент указателя вместо `tl.advance` block-ptr.
-
----
-
-## Итоговые улучшения (для README)
-
-- ✅ **Производительность**: предскейлинг `q`, `exp2` вместо `exp`, переиспользование буферов (`m_i`, `p`), раздельное обновление `acc`.
-- ✅ **Память / UB**: убраны промежуточные `alpha`, `p_cast`, `pv`, block-ptr для маски.
-- ✅ **Совместимость с Ascend**: `q.dtype` вместо `q.type`, прямая адресная арифметика, `range` вместо `tl.range`.
-- ✅ **Гибкость**: поддержка fp8-V, опциональная внешняя маска, inline causal-маска.
-- ✅ **Чистота кода**: однозначные имена (`sm_scale`, `task_m_idx`), отсутствие избыточных `static_assert` и `propagate_nan`.
-
----
-
-## Миграционные заметки для пользователей
-
-- Параметр `qk_scale` **переименован** в `sm_scale`; если раньше передавался уже масштабированный коэффициент, теперь передавайте «сырой» softmax-масштаб (`1/sqrt(d)`), — `RCP_LN2` домножается внутри.
-- Параметр `start_m` **переименован** в `task_m_idx`.
-- Если использовался внешний `ATTEN_MASK` для causal-режима (STAGE 2), его больше **не нужно** передавать — маска генерируется inline. Внешняя маска теперь применяется ко всем блокам дополнительно и должна содержать `-inf`/большие отрицательные значения в маскированных позициях (умножается на `RCP_LN2`).
-- `stride_am` теперь `tl.constexpr` — при вызове должен быть известен на этапе компиляции.
+### Other
+- `p_cast` removed — `p` is used directly in `tl.dot(p, v)`.
+- `STAGE == 1/2/else` initialize only `lo, hi` — all mask handling is moved outside the STAGE branch.
+- `am_ptrs += BLOCK_N` — pointer increment instead of `tl.advance` on block-ptr.
